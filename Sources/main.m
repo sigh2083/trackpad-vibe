@@ -1,5 +1,7 @@
 #import <Cocoa/Cocoa.h>
 #import <CoreGraphics/CoreGraphics.h>
+#import <fcntl.h>
+#import <sys/file.h>
 
 // MARK: - Test logging
 
@@ -477,6 +479,32 @@ static int32_t QOContactFrameCallback(
     return 0;
 }
 
+// MARK: - Single instance guard
+
+// 用内核级文件锁保证同一时间只有一份实例在跑。
+// 锁由内核在进程退出时自动释放，因此不会留下"假锁"卡住下次启动。
+// 锁文件路径固定、不含 Bundle ID，这样不同 build 之间也能互斥。
+static NSString *QOLockPath(void) {
+    NSString *dir = [NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject
+                     stringByAppendingPathComponent:@"TrackpadVibe"];
+    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return [dir stringByAppendingPathComponent:@"instance.lock"];
+}
+
+static BOOL QOAcquireSingleInstanceLock(void) {
+    // 故意不关闭 fd：文件描述符保持打开，锁才持续有效。
+    int fd = open(QOLockPath().fileSystemRepresentation, O_CREAT | O_RDWR, 0644);
+    if (fd < 0) {
+        QOLog(@"Single-instance lock file unavailable; continuing without guard");
+        return YES;  // 连锁文件都建不了时不阻止启动，避免把唯一实例也挡在门外
+    }
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        close(fd);
+        return NO;
+    }
+    return YES;
+}
+
 // MARK: - Menu bar app
 
 @interface QOAppDelegate ()
@@ -758,6 +786,10 @@ int main(int argc, const char *argv[]) {
     @autoreleasepool {
         if (argc > 1 && strcmp(argv[1], "--self-test") == 0) {
             return QORunSelfTests();
+        }
+        if (!QOAcquireSingleInstanceLock()) {
+            QOLog(@"Another instance already running; exiting this one");
+            return 0;  // 返回 0，避免 launchd 把正常去重当成启动失败
         }
         NSApplication *app = NSApplication.sharedApplication;
         QOAppDelegate *delegate = QOAppDelegate.new;
