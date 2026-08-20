@@ -2,6 +2,7 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <fcntl.h>
 #import <sys/file.h>
+#import <IOKit/IOKitLib.h>
 
 // MARK: - Test logging
 
@@ -418,9 +419,19 @@ static QOFiveRecognizer QOGlobalFiveRecognizer;
 static NSLock *QORecognizerLock = nil;
 static NSInteger QOLastFingerCount = -1;
 
+// 重连恢复所需的状态。QOLastFrameUptime 由触控回调更新，菜单用它显示
+// 「上次收到触控」，这是判断绑定是否还活着的唯一可靠信号。
+static NSTimeInterval QOLastFrameUptime = 0;
+static NSTimeInterval QOLastRebindUptime = 0;
+static IONotificationPortRef QONotifyPort = NULL;
+static io_iterator_t QODeviceAppearedIterator = 0;
+static io_iterator_t QODeviceRemovedIterator = 0;
+
 @interface QOAppDelegate : NSObject <NSApplicationDelegate>
 - (void)handleGestureAction:(QOGestureAction)action;
 - (void)handleFingerCount:(NSInteger)count;
+- (void)releaseHeldOption;
+- (void)updateStatus:(NSString *)status;
 @end
 
 static int32_t QOContactFrameCallback(
@@ -442,7 +453,10 @@ static int32_t QOContactFrameCallback(
         };
     }
 
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+
     [QORecognizerLock lock];
+    QOLastFrameUptime = now;
     QOGestureAction action = QOGestureActionNone;
     QOGestureAction fiveFingerAction = QOGestureActionNone;
     QOProcessRecognizers(
@@ -450,7 +464,7 @@ static int32_t QOContactFrameCallback(
         &QOGlobalFiveRecognizer,
         active,
         activeCount,
-        NSProcessInfo.processInfo.systemUptime,
+        now,
         &action,
         &fiveFingerAction
     );
@@ -478,6 +492,118 @@ static int32_t QOContactFrameCallback(
     // same four-finger swipe, Mission Control and App Expose gestures.
     return 0;
 }
+
+// MARK: - Device binding and reconnect recovery
+
+// MTDeviceCreateDefault() 只抓住"调用那一刻"的触控板。蓝牙触控板断开重连、或系统
+// 睡眠唤醒之后，旧句柄既不报错也不再送来任何触控帧：菜单、图标、辅助功能权限、
+// 手动测试按键全都正常，只有手势永远不再触发。2026-08-20 实际发生过一次，静默
+// 失效约两小时，日志里连"四指滑动放行"这种不发按键的行都没有——那是唯一的线索。
+// 所以必须能重新绑定，并且要有一条不依赖任何系统通知的兜底防线。
+
+// 事件驱动的自动重连可能连续触发（例如断连和重连各来一次通知），这里做个下限节流。
+// 菜单里的手动重连不受这个限制——用户点了就必须立刻执行。
+static const NSTimeInterval QORebindMinimumInterval = 15.0;
+
+static void QOStopDevice(void) {
+    if (!QODevice) return;
+    MTUnregisterContactFrameCallback(QODevice, QOContactFrameCallback);
+    MTDeviceStop(QODevice);
+    // MTDeviceRef 实测是 CF 对象（CFGetTypeID 有效、retainCount 为 1、释放后可再创建），
+    // 因此这里必须释放，否则每次重连都会泄漏一个设备对象。
+    CFRelease(QODevice);
+    QODevice = NULL;
+}
+
+static BOOL QOStartDevice(void) {
+    if (QODevice) return YES;
+    QODevice = MTDeviceCreateDefault();
+    if (!QODevice) return NO;
+    MTRegisterContactFrameCallback(QODevice, QOContactFrameCallback);
+    MTDeviceStart(QODevice, 0);
+    return YES;
+}
+
+static void QORebindDevice(NSString *reason, BOOL force) {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ QORebindDevice(reason, force); });
+        return;
+    }
+
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (!force && QOLastRebindUptime > 0 && now - QOLastRebindUptime < QORebindMinimumInterval) return;
+    QOLastRebindUptime = now;
+
+    QOStopDevice();
+
+    // 重新绑定等于把正在进行的手势序列强行截断：先松开可能按下的 Option，
+    // 再清掉两个识别器，否则会残留一个按住的修饰键或半截状态。
+    [QOActiveDelegate releaseHeldOption];
+    [QORecognizerLock lock];
+    QORecognizerReset(&QOGlobalRecognizer);
+    QOFiveRecognizerReset(&QOGlobalFiveRecognizer);
+    QOLastFingerCount = -1;
+    // 给新绑定一个新的计时起点，避免看门狗在下一拍立刻又判定失联。
+    QOLastFrameUptime = now;
+    [QORecognizerLock unlock];
+
+    BOOL ok = QOStartDevice();
+    QOLog([NSString stringWithFormat:@"Device rebind (%@): %@", reason, ok ? @"ok" : @"no device"]);
+    [QOActiveDelegate updateStatus:ok ? @"已重新连接触控板" : @"没有检测到 Magic Trackpad"];
+}
+
+// IOKit 的匹配通知必须把迭代器排空才会继续投递，所以这个 drain 不能省。
+static BOOL QODrainIterator(io_iterator_t iterator) {
+    BOOL any = NO;
+    io_object_t object;
+    while ((object = IOIteratorNext(iterator))) {
+        IOObjectRelease(object);
+        any = YES;
+    }
+    return any;
+}
+
+static void QODeviceIOKitCallback(void *refcon, io_iterator_t iterator) {
+    if (!QODrainIterator(iterator)) return;
+    NSString *reason = (__bridge NSString *)refcon;
+    // 设备刚在 IOKit 里出现时通常还没完全就绪，等一拍再抓。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        QORebindDevice(reason, NO);
+    });
+}
+
+static void QOInstallDeviceNotifications(void) {
+    QONotifyPort = IONotificationPortCreate(kIOMainPortDefault);
+    if (!QONotifyPort) {
+        QOLog(@"IOKit notification port unavailable; relying on watchdog only");
+        return;
+    }
+    CFRunLoopAddSource(CFRunLoopGetMain(),
+                       IONotificationPortGetRunLoopSource(QONotifyPort),
+                       kCFRunLoopDefaultMode);
+
+    // IOServiceMatching 的字典会被调用方接管，两次注册必须各建一份。
+    kern_return_t appeared = IOServiceAddMatchingNotification(
+        QONotifyPort, kIOMatchedNotification, IOServiceMatching("AppleMultitouchDevice"),
+        QODeviceIOKitCallback, (__bridge void *)@"device appeared", &QODeviceAppearedIterator);
+    kern_return_t removed = IOServiceAddMatchingNotification(
+        QONotifyPort, kIOTerminatedNotification, IOServiceMatching("AppleMultitouchDevice"),
+        QODeviceIOKitCallback, (__bridge void *)@"device removed", &QODeviceRemovedIterator);
+
+    // 首次注册返回的是"当前已存在"的对象，必须排空才算完成注册。
+    if (appeared == KERN_SUCCESS) QODrainIterator(QODeviceAppearedIterator);
+    if (removed == KERN_SUCCESS) QODrainIterator(QODeviceRemovedIterator);
+    QOLog([NSString stringWithFormat:@"IOKit device notifications: appeared=%d removed=%d",
+           appeared == KERN_SUCCESS, removed == KERN_SUCCESS]);
+}
+
+static void QOTeardownRecovery(void) {
+    if (QODeviceAppearedIterator) { IOObjectRelease(QODeviceAppearedIterator); QODeviceAppearedIterator = 0; }
+    if (QODeviceRemovedIterator) { IOObjectRelease(QODeviceRemovedIterator); QODeviceRemovedIterator = 0; }
+    if (QONotifyPort) { IONotificationPortDestroy(QONotifyPort); QONotifyPort = NULL; }
+}
+
 
 // MARK: - Single instance guard
 
@@ -507,10 +633,11 @@ static BOOL QOAcquireSingleInstanceLock(void) {
 
 // MARK: - Menu bar app
 
-@interface QOAppDelegate ()
+@interface QOAppDelegate () <NSMenuDelegate>
 @property(nonatomic, strong) NSStatusItem *statusItem;
 @property(nonatomic, strong) NSMenuItem *statusMenuItem;
 @property(nonatomic, strong) NSMenuItem *fingerMenuItem;
+@property(nonatomic, strong) NSMenuItem *freshnessMenuItem;
 @property(nonatomic, strong) QORightOptionEmitter *emitter;
 @end
 
@@ -524,10 +651,7 @@ static BOOL QOAcquireSingleInstanceLock(void) {
     self.emitter = QORightOptionEmitter.new;
     [self configureMenu];
 
-    QODevice = MTDeviceCreateDefault();
-    if (QODevice) {
-        MTRegisterContactFrameCallback(QODevice, QOContactFrameCallback);
-        MTDeviceStart(QODevice, 0);
+    if (QOStartDevice()) {
         [self updateStatus:[self.emitter hasPermission] ? @"监听中：等待四指" : @"监听中：需要辅助功能权限"];
         QOLog(@"Multitouch monitoring started");
     } else {
@@ -535,24 +659,39 @@ static BOOL QOAcquireSingleInstanceLock(void) {
         QOLog(@"No default multitouch device found");
     }
 
+    // 触控板断连重连、睡眠唤醒之后旧句柄会静默失效，这两条负责把它重新绑回来；
+    // 兜底是菜单里的「重新连接触控板」，由用户手动触发。
+    QOInstallDeviceNotifications();
+    [NSWorkspace.sharedWorkspace.notificationCenter addObserver:self
+                                                      selector:@selector(systemDidWake:)
+                                                          name:NSWorkspaceDidWakeNotification
+                                                        object:nil];
+
     if (![self.emitter hasPermission]) [self.emitter requestPermission];
     QOLog([NSString stringWithFormat:@"App launched; accessibility=%d", [self.emitter hasPermission]]);
 }
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
     [self.emitter keyUp];
-    if (QODevice) {
-        MTUnregisterContactFrameCallback(QODevice, QOContactFrameCallback);
-        MTDeviceStop(QODevice);
-        QODevice = NULL;
-    }
+    [NSWorkspace.sharedWorkspace.notificationCenter removeObserver:self];
+    QOTeardownRecovery();
+    QOStopDevice();
     QOLog(@"App terminated");
+}
+
+- (void)systemDidWake:(NSNotification *)notification {
+    QORebindDevice(@"system wake", NO);
+}
+
+- (void)releaseHeldOption {
+    [self.emitter keyUp];
 }
 
 - (void)configureMenu {
     self.statusItem = [NSStatusBar.systemStatusBar statusItemWithLength:NSVariableStatusItemLength];
     self.statusItem.button.title = @"4⌥ 5↩";
     self.statusItem.button.toolTip = @"Trackpad Vibe：四指右 Option / 五指回车";
+
 
     NSMenu *menu = NSMenu.new;
     self.statusMenuItem = [[NSMenuItem alloc] initWithTitle:@"正在启动…" action:nil keyEquivalent:@""];
@@ -562,6 +701,17 @@ static BOOL QOAcquireSingleInstanceLock(void) {
     self.fingerMenuItem = [[NSMenuItem alloc] initWithTitle:@"当前触点：0" action:nil keyEquivalent:@""];
     self.fingerMenuItem.enabled = NO;
     [menu addItem:self.fingerMenuItem];
+
+    // 绑定失效时界面没有任何征兆，这一行是唯一能一眼看出来的信号：
+    // 明明刚碰过触控板，这里却显示很久以前，就说明该点下面那条重新连接了。
+    self.freshnessMenuItem = [[NSMenuItem alloc] initWithTitle:@"上次收到触控：—" action:nil keyEquivalent:@""];
+    self.freshnessMenuItem.enabled = NO;
+    [menu addItem:self.freshnessMenuItem];
+    [menu addItem:NSMenuItem.separatorItem];
+
+    NSMenuItem *rebindItem = [[NSMenuItem alloc] initWithTitle:@"重新连接触控板" action:@selector(rebindDevice:) keyEquivalent:@""];
+    rebindItem.target = self;
+    [menu addItem:rebindItem];
     [menu addItem:NSMenuItem.separatorItem];
 
     NSMenuItem *testItem = [[NSMenuItem alloc] initWithTitle:@"测试一次右 Option" action:@selector(testRightOption:) keyEquivalent:@""];
@@ -577,9 +727,10 @@ static BOOL QOAcquireSingleInstanceLock(void) {
     [menu addItem:permissionItem];
     [menu addItem:NSMenuItem.separatorItem];
 
-    NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"退出测试版" action:@selector(quit:) keyEquivalent:@"q"];
+    NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"退出" action:@selector(quit:) keyEquivalent:@"q"];
     quitItem.target = self;
     [menu addItem:quitItem];
+    menu.delegate = self;
     self.statusItem.menu = menu;
 }
 
@@ -601,6 +752,30 @@ static BOOL QOAcquireSingleInstanceLock(void) {
         [self updateStatus:@"未授权，无法发送按键"];
         [self.emitter requestPermission];
     }
+}
+
+// 菜单每次打开时刷新，避免显示一个早就过期的数字。
+- (void)menuWillOpen:(NSMenu *)menu {
+    [QORecognizerLock lock];
+    NSTimeInterval lastFrame = QOLastFrameUptime;
+    [QORecognizerLock unlock];
+
+    if (lastFrame <= 0) {
+        self.freshnessMenuItem.title = @"上次收到触控：启动后还没有过";
+        return;
+    }
+    NSTimeInterval age = NSProcessInfo.processInfo.systemUptime - lastFrame;
+    if (age < 60) {
+        self.freshnessMenuItem.title = [NSString stringWithFormat:@"上次收到触控：%.0f 秒前", age];
+    } else if (age < 3600) {
+        self.freshnessMenuItem.title = [NSString stringWithFormat:@"上次收到触控：%.0f 分钟前", age / 60];
+    } else {
+        self.freshnessMenuItem.title = [NSString stringWithFormat:@"上次收到触控：%.1f 小时前", age / 3600];
+    }
+}
+
+- (void)rebindDevice:(id)sender {
+    QORebindDevice(@"manual menu action", YES);
 }
 
 - (void)requestAccessibility:(id)sender {

@@ -15,6 +15,7 @@ CLANG_MODULE_CACHE_PATH="$build_dir/ModuleCache" clang \
   -O2 \
   -framework AppKit \
   -framework CoreGraphics \
+  -framework IOKit \
   -F /System/Library/PrivateFrameworks \
   -framework MultitouchSupport \
   "$project_dir/Sources/main.m" \
