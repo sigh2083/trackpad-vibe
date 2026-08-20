@@ -57,3 +57,7 @@
 - 不联网、无订阅、无遥测。
 
 运行日志写入 `/private/tmp/TrackpadVibe.log`。
+
+## 许可证
+
+MIT License，详见 [LICENSE](LICENSE)。
