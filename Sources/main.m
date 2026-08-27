@@ -37,6 +37,7 @@ typedef NS_ENUM(NSInteger, QOGestureAction) {
     QOGestureActionReleaseRightOption,
     QOGestureActionPassThroughMovement,
     QOGestureActionTapReturn,
+    QOGestureActionLongPressDelete,
 };
 
 typedef NS_ENUM(NSInteger, QORecognizerState) {
@@ -169,6 +170,15 @@ typedef struct {
 } QOFiveRecognizer;
 
 static const NSTimeInterval QOFiveTapMaximumDuration = 0.35;
+// 长按删除的下限。0.35~0.70 秒之间是死区，抬手什么都不发：五指落下到开始捏合 /
+// 张开之间常有短暂停顿，留出这段缓冲能挡掉大部分误触，而删除是破坏性动作。
+static const NSTimeInterval QOFiveLongPressThreshold = 0.70;
+// 五指专用的移动阈值，比四指的 0.022（约 3.5mm）宽。长按要按住 0.70 秒以上，
+// 手指自然漂移很容易超过 3.5mm；放宽到 0.05（约 8mm）既挡得住漂移，又不影响
+// 「有意滑开取消」这个动作——取消时滑开的距离远不止 8mm。
+static const float QOFiveMovementThreshold = 0.05f;
+// 长按之后手指更放松、抬手更散，0.12 秒的常规宽限可能不够。
+static const NSTimeInterval QOFiveLongPressReleaseGrace = 0.30;
 
 static void QOFiveRecognizerReset(QOFiveRecognizer *recognizer) {
     memset(recognizer, 0, sizeof(*recognizer));
@@ -196,12 +206,24 @@ static BOOL QOFiveHasMoved(
             found = YES;
             float dx = current.x - origin.x;
             float dy = current.y - origin.y;
-            if (sqrtf(dx * dx + dy * dy) > QOMovementThreshold) return YES;
+            if (sqrtf(dx * dx + dy * dy) > QOFiveMovementThreshold) return YES;
             break;
         }
         if (!found) return YES;
     }
     return NO;
+}
+
+// 抬手时按按住时长分三档：轻点发回车，死区什么都不发，长按发删除。判定只在全部
+// 手指离开的那一帧发生，所以一次触控序列最多发一个动作，天然不会重复触发。
+static QOGestureAction QOFiveActionForDuration(NSTimeInterval duration) {
+    if (duration <= QOFiveTapMaximumDuration) return QOGestureActionTapReturn;
+    if (duration >= QOFiveLongPressThreshold) return QOGestureActionLongPressDelete;
+    return QOGestureActionNone;
+}
+
+static NSTimeInterval QOFiveReleaseGraceFor(NSTimeInterval duration) {
+    return duration >= QOFiveLongPressThreshold ? QOFiveLongPressReleaseGrace : QOReleaseGrace;
 }
 
 static QOGestureAction QOFiveRecognizerProcess(
@@ -225,26 +247,27 @@ static QOGestureAction QOFiveRecognizerProcess(
                 return QOGestureActionNone;
             }
             if (count == 5) {
-                if (QOFiveHasMoved(recognizer, touches, count)
-                    || now - recognizer->startedAt > QOFiveTapMaximumDuration) {
+                // 移动是唯一的取消条件。停留多久都不取消：超过 0.35 秒只是不再算
+                // 轻点，按满 0.70 秒之后抬手就是删除。想反悔就把手指滑开。
+                if (QOFiveHasMoved(recognizer, touches, count)) {
                     recognizer->state = QOFiveRecognizerStateCancelled;
                 }
                 return QOGestureActionNone;
             }
             if (count == 0) {
-                BOOL isQuickTap = now - recognizer->startedAt <= QOFiveTapMaximumDuration;
+                QOGestureAction action = QOFiveActionForDuration(now - recognizer->startedAt);
                 QOFiveRecognizerReset(recognizer);
-                return isQuickTap ? QOGestureActionTapReturn : QOGestureActionNone;
+                return action;
             }
             recognizer->state = QOFiveRecognizerStateReleasing;
-            recognizer->releaseDeadline = now + QOReleaseGrace;
+            recognizer->releaseDeadline = now + QOFiveReleaseGraceFor(now - recognizer->startedAt);
             return QOGestureActionNone;
 
         case QOFiveRecognizerStateReleasing:
             if (count == 0) {
-                BOOL isQuickTap = now - recognizer->startedAt <= QOFiveTapMaximumDuration;
+                QOGestureAction action = QOFiveActionForDuration(now - recognizer->startedAt);
                 QOFiveRecognizerReset(recognizer);
-                return isQuickTap ? QOGestureActionTapReturn : QOGestureActionNone;
+                return action;
             }
             if (now >= recognizer->releaseDeadline || count >= 5) {
                 recognizer->state = QOFiveRecognizerStateCancelled;
@@ -297,6 +320,7 @@ static void QOProcessRecognizers(
 - (BOOL)requestPermission;
 - (void)tap;
 - (void)tapReturn;
+- (void)tapDelete;
 - (void)keyDown;
 - (void)keyUp;
 @end
@@ -351,6 +375,29 @@ static void QOProcessRecognizers(
         CGEventPost(kCGHIDEventTap, down);
         CGEventPost(kCGHIDEventTap, up);
         QOLog(@"Return tap posted");
+    }
+    if (down) CFRelease(down);
+    if (up) CFRelease(up);
+    if (source) CFRelease(source);
+}
+
+// 删除键（keycode 51，即 Delete / Backspace）。用来删掉已经选中的内容——
+// 选区由三指拖移之类的原生手势产生，这里只负责按一次删除。
+- (void)tapDelete {
+    if (![self hasPermission]) {
+        QOLog(@"Delete tap blocked: Accessibility permission missing");
+        return;
+    }
+    CGEventFlags flags = [self currentFlags];
+    CGEventSourceRef source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
+    CGEventRef down = CGEventCreateKeyboardEvent(source, 51, true);
+    CGEventRef up = CGEventCreateKeyboardEvent(source, 51, false);
+    if (down && up) {
+        CGEventSetFlags(down, flags);
+        CGEventSetFlags(up, flags);
+        CGEventPost(kCGHIDEventTap, down);
+        CGEventPost(kCGHIDEventTap, up);
+        QOLog(@"Delete tap posted");
     }
     if (down) CFRelease(down);
     if (up) CFRelease(up);
@@ -639,6 +686,8 @@ static BOOL QOAcquireSingleInstanceLock(void) {
 @property(nonatomic, strong) NSMenuItem *fingerMenuItem;
 @property(nonatomic, strong) NSMenuItem *freshnessMenuItem;
 @property(nonatomic, strong) QORightOptionEmitter *emitter;
+@property(nonatomic, strong) NSMenuItem *pauseMenuItem;
+@property(nonatomic) BOOL paused;
 @end
 
 @implementation QOAppDelegate
@@ -709,6 +758,11 @@ static BOOL QOAcquireSingleInstanceLock(void) {
     [menu addItem:self.freshnessMenuItem];
     [menu addItem:NSMenuItem.separatorItem];
 
+    self.pauseMenuItem = [[NSMenuItem alloc] initWithTitle:@"暂停手势" action:@selector(togglePause:) keyEquivalent:@""];
+    self.pauseMenuItem.target = self;
+    [menu addItem:self.pauseMenuItem];
+    [menu addItem:NSMenuItem.separatorItem];
+
     NSMenuItem *rebindItem = [[NSMenuItem alloc] initWithTitle:@"重新连接触控板" action:@selector(rebindDevice:) keyEquivalent:@""];
     rebindItem.target = self;
     [menu addItem:rebindItem];
@@ -732,6 +786,30 @@ static BOOL QOAcquireSingleInstanceLock(void) {
     [menu addItem:quitItem];
     menu.delegate = self;
     self.statusItem.menu = menu;
+    [self refreshPauseUI];
+}
+
+// 暂停不写进偏好设置，重启即恢复启用。如果暂停能跨重启存活，某天重启后发现手势
+// 不灵时就要先分辨「是我自己暂停了，还是绑定又静默失效了」——那会污染唯一的
+// 故障判断信号（看日志涨不涨）。
+- (void)togglePause:(id)sender {
+    self.paused = !self.paused;
+    // 两个方向都要清识别器：暂停时手指可能正按在板上，恢复时那半截手势不该续上。
+    [self.emitter keyUp];  // 先松开可能按下的 Option，避免修饰键卡在按下状态
+    [QORecognizerLock lock];
+    QORecognizerReset(&QOGlobalRecognizer);
+    QOFiveRecognizerReset(&QOGlobalFiveRecognizer);
+    [QORecognizerLock unlock];
+    [self refreshPauseUI];
+    [self updateStatus:self.paused ? @"已暂停：手势不发送按键" : @"已恢复：手势正常发送"];
+}
+
+- (void)refreshPauseUI {
+    self.pauseMenuItem.title = self.paused ? @"恢复手势" : @"暂停手势";
+    self.statusItem.button.appearsDisabled = self.paused;
+    self.statusItem.button.toolTip = self.paused
+        ? @"Trackpad Vibe：已暂停"
+        : @"Trackpad Vibe：四指右 Option / 五指回车、五指长按删除";
 }
 
 - (void)testReturn:(id)sender {
@@ -788,6 +866,9 @@ static BOOL QOAcquireSingleInstanceLock(void) {
 }
 
 - (void)handleGestureAction:(QOGestureAction)action {
+    // 暂停时只拦按键输出，触控监听、触点计数和「上次收到触控」照常更新——恢复
+    // 因此是瞬时的，不必再走一次设备重新绑定（那条路径正是静默失效的高危区）。
+    if (self.paused) return;
     switch (action) {
         case QOGestureActionTapRightOption:
             [self.emitter tap];
@@ -808,6 +889,10 @@ static BOOL QOAcquireSingleInstanceLock(void) {
         case QOGestureActionTapReturn:
             [self.emitter tapReturn];
             [self updateStatus:@"五指轻点 → 回车"];
+            break;
+        case QOGestureActionLongPressDelete:
+            [self.emitter tapDelete];
+            [self updateStatus:@"五指长按 → 删除"];
             break;
         case QOGestureActionNone:
             break;
@@ -905,15 +990,60 @@ static int QORunSelfTests(void) {
 
     QOFiveRecognizerReset(&fiveRecognizer);
     QOFiveRecognizerProcess(&fiveRecognizer, fiveTouches, 5, 0);
-    QOMakeFiveTouches(fiveTouches, 0.04f);
+    QOMakeFiveTouches(fiveTouches, 0.06f);
     passed &= QOExpect(@"five movement cancels", QOFiveRecognizerProcess(&fiveRecognizer, fiveTouches, 5, 0.10), QOGestureActionNone);
     passed &= QOExpect(@"five moved release stays silent", QOFiveRecognizerProcess(&fiveRecognizer, NULL, 0, 0.16), QOGestureActionNone);
 
+    // 死区：0.35~0.70 秒之间抬手什么都不发，这是长按删除的防误触缓冲。
     QOMakeFiveTouches(fiveTouches, 0);
     QOFiveRecognizerReset(&fiveRecognizer);
     QOFiveRecognizerProcess(&fiveRecognizer, fiveTouches, 5, 0);
-    passed &= QOExpect(@"five hold stays silent", QOFiveRecognizerProcess(&fiveRecognizer, fiveTouches, 5, 0.40), QOGestureActionNone);
-    passed &= QOExpect(@"five hold release stays silent", QOFiveRecognizerProcess(&fiveRecognizer, NULL, 0, 0.50), QOGestureActionNone);
+    passed &= QOExpect(@"five dead zone stays silent", QOFiveRecognizerProcess(&fiveRecognizer, fiveTouches, 5, 0.40), QOGestureActionNone);
+    passed &= QOExpect(@"five dead zone release stays silent", QOFiveRecognizerProcess(&fiveRecognizer, NULL, 0, 0.50), QOGestureActionNone);
+
+    // 按满 0.70 秒后抬手发删除。按住期间不发，所以还来得及滑开取消。
+    QOFiveRecognizerReset(&fiveRecognizer);
+    QOFiveRecognizerProcess(&fiveRecognizer, fiveTouches, 5, 0);
+    passed &= QOExpect(@"five long press silent while held", QOFiveRecognizerProcess(&fiveRecognizer, fiveTouches, 5, 0.80), QOGestureActionNone);
+    passed &= QOExpect(@"five long press release deletes", QOFiveRecognizerProcess(&fiveRecognizer, NULL, 0, 0.85), QOGestureActionLongPressDelete);
+
+    // 按住再久也只发一次：判定只在 count==0 那一帧发生，不存在连发删除的路径。
+    QOFiveRecognizerReset(&fiveRecognizer);
+    QOFiveRecognizerProcess(&fiveRecognizer, fiveTouches, 5, 0);
+    QOFiveRecognizerProcess(&fiveRecognizer, fiveTouches, 5, 1.00);
+    QOFiveRecognizerProcess(&fiveRecognizer, fiveTouches, 5, 2.00);
+    passed &= QOExpect(@"five long hold release deletes once", QOFiveRecognizerProcess(&fiveRecognizer, NULL, 0, 2.10), QOGestureActionLongPressDelete);
+    passed &= QOExpect(@"five long hold no repeat", QOFiveRecognizerProcess(&fiveRecognizer, NULL, 0, 2.20), QOGestureActionNone);
+
+    // 长按之后滑开 = 取消，抬手什么都不发。这是唯一的反悔通道。
+    QOFiveRecognizerReset(&fiveRecognizer);
+    QOMakeFiveTouches(fiveTouches, 0);
+    QOFiveRecognizerProcess(&fiveRecognizer, fiveTouches, 5, 0);
+    QOFiveRecognizerProcess(&fiveRecognizer, fiveTouches, 5, 0.80);
+    QOMakeFiveTouches(fiveTouches, 0.06f);
+    passed &= QOExpect(@"five long press slide cancels", QOFiveRecognizerProcess(&fiveRecognizer, fiveTouches, 5, 0.90), QOGestureActionNone);
+    passed &= QOExpect(@"five long press cancelled release silent", QOFiveRecognizerProcess(&fiveRecognizer, NULL, 0, 1.00), QOGestureActionNone);
+
+    // 阈值回归：0.035（约 5.6mm）是按住 0.70 秒时手指的自然漂移量级，不该取消
+    // 长按。旧的 0.022（约 3.5mm）会把它误判成移动，这条用例专门锁住这个放宽。
+    QOMakeFiveTouches(fiveTouches, 0);
+    QOFiveRecognizerReset(&fiveRecognizer);
+    QOFiveRecognizerProcess(&fiveRecognizer, fiveTouches, 5, 0);
+    QOMakeFiveTouches(fiveTouches, 0.035f);
+    passed &= QOExpect(@"five natural drift does not cancel", QOFiveRecognizerProcess(&fiveRecognizer, fiveTouches, 5, 0.50), QOGestureActionNone);
+    passed &= QOExpect(@"five drifted long press still deletes", QOFiveRecognizerProcess(&fiveRecognizer, NULL, 0, 0.80), QOGestureActionLongPressDelete);
+
+    // 长按之后分批抬手（5→4→3→0）仍要发出删除。常规 0.12 秒宽限在这里不够用，
+    // 这条正是 QOFiveLongPressReleaseGrace 的回归保护。
+    QOMakeFiveTouches(fiveTouches, 0);
+    QOFiveRecognizerReset(&fiveRecognizer);
+    QOFiveRecognizerProcess(&fiveRecognizer, fiveTouches, 5, 0);
+    QOFiveRecognizerProcess(&fiveRecognizer, fiveTouches, 5, 0.80);
+    passed &= QOExpect(@"five long press staggered 4 silent", QOFiveRecognizerProcess(&fiveRecognizer, fiveTouches, 4, 0.85), QOGestureActionNone);
+    // 1.10 落在旧宽限（0.85+0.12=0.97）之外、新宽限（0.85+0.30=1.15）之内。
+    // 宽限一旦退回 0.12，这一帧就会把序列判成取消，下一行的删除随之消失。
+    passed &= QOExpect(@"five long press staggered 3 silent", QOFiveRecognizerProcess(&fiveRecognizer, fiveTouches, 3, 1.10), QOGestureActionNone);
+    passed &= QOExpect(@"five long press staggered release deletes", QOFiveRecognizerProcess(&fiveRecognizer, NULL, 0, 1.20), QOGestureActionLongPressDelete);
 
     // Real trackpad releases are commonly staggered. A five-finger sequence
     // must own all intermediate 4/3-finger frames and emit Return only once.
@@ -952,6 +1082,19 @@ static int QORunSelfTests(void) {
     QOProcessRecognizers(&coordinatedFour, &coordinatedFive, NULL, 0, 0.17, &fourAction, &fiveAction);
     passed &= QOExpect(@"5-4-3-0 release four silent", fourAction, QOGestureActionNone);
     passed &= QOExpect(@"5-4-3-0 release return", fiveAction, QOGestureActionTapReturn);
+
+    // 协调层：长按序列同样要独占 4/3 指的中间帧，不能漏出 Option 或回车。
+    QOMakeFiveTouches(fiveTouches, 0);
+    QORecognizerReset(&coordinatedFour);
+    QOFiveRecognizerReset(&coordinatedFive);
+    QOProcessRecognizers(&coordinatedFour, &coordinatedFive, fiveTouches, 5, 0.00, &fourAction, &fiveAction);
+    QOProcessRecognizers(&coordinatedFour, &coordinatedFive, fiveTouches, 5, 0.80, &fourAction, &fiveAction);
+    QOProcessRecognizers(&coordinatedFour, &coordinatedFive, fiveTouches, 4, 0.85, &fourAction, &fiveAction);
+    passed &= QOExpect(@"5-hold-4-0 middle four silent", fourAction, QOGestureActionNone);
+    passed &= QOExpect(@"5-hold-4-0 middle five silent", fiveAction, QOGestureActionNone);
+    QOProcessRecognizers(&coordinatedFour, &coordinatedFive, NULL, 0, 0.95, &fourAction, &fiveAction);
+    passed &= QOExpect(@"5-hold-4-0 release four silent", fourAction, QOGestureActionNone);
+    passed &= QOExpect(@"5-hold-4-0 release deletes", fiveAction, QOGestureActionLongPressDelete);
 
     if (passed) puts("All recognizer self-tests passed");
     return passed ? 0 : 1;
